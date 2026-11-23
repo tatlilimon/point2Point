@@ -1,11 +1,13 @@
 import tkinter as tk
 from tkinter import ttk
-import math
+import shutil
 import subprocess
 import os
-import re
+import sys
 import time
 import tempfile
+
+import measure_core
 
 # PIL for better image handling
 try:
@@ -20,61 +22,18 @@ def get_monitors():
     """Detect available monitors with their positions."""
     monitors = []
 
-    # Try xrandr first (works on X11 and XWayland, gives position info)
-    try:
-        result = subprocess.run(["xrandr", "--query"], capture_output=True, text=True, timeout=3)
+    # Try xrandr first (works on X11 and XWayland, gives position info),
+    # then wlr-randr (Wayland - wlroots based compositors)
+    for command, parse in ((["xrandr", "--query"], measure_core.parse_xrandr),
+                           (["wlr-randr"], measure_core.parse_wlr_randr)):
+        try:
+            result = subprocess.run(command, capture_output=True, text=True, timeout=3)
+        except (subprocess.SubprocessError, OSError):
+            continue
         if result.returncode == 0:
-            for line in result.stdout.split('\n'):
-                if ' connected' in line:
-                    # Parse: "DP-3 connected 1920x1080+0+600" or "DP-3 connected primary 1920x1080+1920+600"
-                    match = re.search(r'^(\S+)\s+connected\s+(?:primary\s+)?(\d+)x(\d+)\+(\d+)\+(\d+)', line)
-                    if match:
-                        monitors.append({
-                            'name': match.group(1),
-                            'width': int(match.group(2)),
-                            'height': int(match.group(3)),
-                            'x': int(match.group(4)),
-                            'y': int(match.group(5))
-                        })
+            monitors = parse(result.stdout)
             if monitors:
-                # Sort by x position (left to right)
-                monitors.sort(key=lambda m: (m['x'], m['y']))
                 return monitors
-    except (subprocess.SubprocessError, FileNotFoundError):
-        pass
-
-    # Try wlr-randr (Wayland - wlroots based compositors)
-    try:
-        result = subprocess.run(["wlr-randr"], capture_output=True, text=True, timeout=3)
-        if result.returncode == 0:
-            current_monitor = None
-            current_pos = (0, 0)
-            for line in result.stdout.split('\n'):
-                if line and not line.startswith(' ') and not line.startswith('\t'):
-                    current_monitor = line.strip()
-                elif current_monitor:
-                    # Look for position
-                    pos_match = re.search(r'Position:\s*(\d+),(\d+)', line)
-                    if pos_match:
-                        current_pos = (int(pos_match.group(1)), int(pos_match.group(2)))
-                    # Look for current mode
-                    if 'current' in line.lower():
-                        match = re.search(r'(\d+)x(\d+)', line)
-                        if match:
-                            monitors.append({
-                                'name': current_monitor,
-                                'width': int(match.group(1)),
-                                'height': int(match.group(2)),
-                                'x': current_pos[0],
-                                'y': current_pos[1]
-                            })
-                            current_monitor = None
-                            current_pos = (0, 0)
-            if monitors:
-                monitors.sort(key=lambda m: (m['x'], m['y']))
-                return monitors
-    except (subprocess.SubprocessError, FileNotFoundError):
-        pass
 
     # Fallback: use tkinter (single monitor, no position)
     try:
@@ -171,11 +130,11 @@ class ScreenshotMeasure(tk.Toplevel):
         self.callback = callback
         self.parent = parent
         self.point1 = None
-        # Use /tmp on Linux/macOS, fallback to tempfile for others
-        if os.name == 'posix':
-            self.screenshot_path = "/tmp/pixel_measure_screenshot.png"
-        else:
-            self.screenshot_path = os.path.join(tempfile.gettempdir(), "pixel_measure_screenshot.png")
+        # A private directory (mode 0700): a fixed name in /tmp was readable by
+        # other users (the screenshot shows the whole desktop) and could be
+        # replaced by a symlink.
+        self.screenshot_dir = tempfile.mkdtemp(prefix="point2point-")
+        self.screenshot_path = os.path.join(self.screenshot_dir, "screenshot.png")
         self.monitor_selection = monitor_selection
         self.monitors = monitors or []
         self.photo = None
@@ -189,20 +148,12 @@ class ScreenshotMeasure(tk.Toplevel):
 
         # Take screenshot first
         if not self.take_screenshot():
-            print("Screenshot failed!")
-            callback(None, None)
-            return
-
-        # Verify screenshot exists
-        if not os.path.exists(self.screenshot_path):
-            print(f"Screenshot file not found: {self.screenshot_path}")
-            callback(None, None)
+            self.fail(measure_core.NO_SCREENSHOT_TOOL)
             return
 
         file_size = os.path.getsize(self.screenshot_path)
         if file_size < 1000:
-            print(f"Screenshot file too small: {file_size} bytes")
-            callback(None, None)
+            self.fail(f"Screenshot looks empty ({file_size} bytes)")
             return
 
         super().__init__(parent)
@@ -210,19 +161,22 @@ class ScreenshotMeasure(tk.Toplevel):
 
         # Load and optionally crop image
         if not self.load_image():
-            callback(None, None)
+            self.destroy()
+            self.fail("The screenshot could not be opened (is Pillow installed?)")
             return
 
         # Get dimensions for display
         if self.selected_monitor:
             display_w = self.selected_monitor['width']
             display_h = self.selected_monitor['height']
+            pos_x, pos_y = self.selected_monitor['x'], self.selected_monitor['y']
         else:
             display_w = self.winfo_screenwidth()
             display_h = self.winfo_screenheight()
+            pos_x = pos_y = 0
 
-        # Setup window
-        self.geometry(f"{display_w}x{display_h}+0+0")
+        # Setup window on the measured monitor, so the image is shown 1:1 there
+        self.geometry(f"{display_w}x{display_h}+{pos_x}+{pos_y}")
         self.attributes('-fullscreen', True)
         self.attributes('-topmost', True)
         self.configure(bg='black')
@@ -263,20 +217,9 @@ class ScreenshotMeasure(tk.Toplevel):
             # Crop to selected monitor if not "all"
             if self.selected_monitor:
                 mon = self.selected_monitor
-                x1 = mon['x']
-                y1 = mon['y']
-                x2 = x1 + mon['width']
-                y2 = y1 + mon['height']
-
-                print(f"Cropping to monitor: {mon['name']} ({x1},{y1}) to ({x2},{y2})")
-
-                # Ensure crop region is within image bounds
-                x1 = max(0, min(x1, full_w))
-                y1 = max(0, min(y1, full_h))
-                x2 = max(0, min(x2, full_w))
-                y2 = max(0, min(y2, full_h))
-
-                self.pil_image = self.pil_image.crop((x1, y1, x2, y2))
+                box = measure_core.crop_box(mon, (full_w, full_h))
+                print(f"Cropping to monitor: {mon['name']} {box}")
+                self.pil_image = self.pil_image.crop(box)
                 crop_w, crop_h = self.pil_image.size
                 print(f"Cropped image: {crop_w}x{crop_h}")
 
@@ -288,52 +231,44 @@ class ScreenshotMeasure(tk.Toplevel):
             return False
 
     def take_screenshot(self):
-        """Take screenshot of full desktop."""
-        # Remove old screenshot
-        if os.path.exists(self.screenshot_path):
-            os.remove(self.screenshot_path)
+        """Take screenshot of full desktop. Returns True when a file was written."""
+        tools = [
+            ["gnome-screenshot", "-f", self.screenshot_path],  # GNOME, all monitors
+            ["grim", self.screenshot_path],                    # wlroots Wayland
+            ["scrot", self.screenshot_path],                   # X11 (fresh dir, nothing to overwrite)
+        ]
+        if sys.platform == "darwin":
+            tools.insert(0, ["screencapture", "-x", self.screenshot_path])
 
-        # Use gnome-screenshot (captures all monitors)
-        try:
-            result = subprocess.run(
-                ["gnome-screenshot", "-f", self.screenshot_path],
-                capture_output=True, timeout=10
-            )
+        for command in tools:
+            try:
+                subprocess.run(command, capture_output=True, timeout=10)
+            except (subprocess.SubprocessError, OSError) as e:
+                print(f"{command[0]} failed: {e}")
+                continue
             time.sleep(0.3)
             if os.path.exists(self.screenshot_path):
-                print(f"Screenshot saved: {self.screenshot_path}")
+                print(f"Screenshot saved with {command[0]}")
                 return True
-        except (subprocess.SubprocessError, FileNotFoundError) as e:
-            print(f"gnome-screenshot failed: {e}")
 
-        # Try grim (Wayland)
-        try:
-            result = subprocess.run(
-                ["grim", self.screenshot_path],
-                capture_output=True, timeout=10
-            )
-            time.sleep(0.3)
-            if os.path.exists(self.screenshot_path):
-                print(f"Screenshot saved with grim: {self.screenshot_path}")
+        # Last resort: Pillow's ImageGrab (Windows, macOS, some X11 setups)
+        if HAS_PIL:
+            try:
+                from PIL import ImageGrab
+                ImageGrab.grab(all_screens=True).save(self.screenshot_path)
+                print("Screenshot saved with Pillow ImageGrab")
                 return True
-        except (subprocess.SubprocessError, FileNotFoundError) as e:
-            print(f"grim failed: {e}")
-
-        # Try scrot (X11)
-        try:
-            result = subprocess.run(
-                ["scrot", self.screenshot_path],
-                capture_output=True, timeout=10
-            )
-            time.sleep(0.3)
-            if os.path.exists(self.screenshot_path):
-                print(f"Screenshot saved with scrot: {self.screenshot_path}")
-                return True
-        except (subprocess.SubprocessError, FileNotFoundError) as e:
-            print(f"scrot failed: {e}")
+            except Exception as e:
+                print(f"ImageGrab failed: {e}")
 
         print("No screenshot tool worked!")
         return False
+
+    def fail(self, message):
+        """Clean up and report *message* to the main window."""
+        print(message)
+        self.cleanup()
+        self.callback(None, None, message)
 
     def on_click(self, event):
         x, y = event.x, event.y
@@ -363,9 +298,7 @@ class ScreenshotMeasure(tk.Toplevel):
             self.canvas.create_line(self.point1[0], self.point1[1],
                                    event.x, event.y,
                                    fill="cyan", width=2, dash=(5, 5), tags="preview")
-            dx = event.x - self.point1[0]
-            dy = event.y - self.point1[1]
-            dist = math.sqrt(dx**2 + dy**2)
+            dist = measure_core.distance(self.point1, (event.x, event.y))
             self.canvas.delete("dist_label")
             mid_x = (self.point1[0] + event.x) / 2
             mid_y = (self.point1[1] + event.y) / 2
@@ -380,11 +313,7 @@ class ScreenshotMeasure(tk.Toplevel):
         self.destroy()
 
     def cleanup(self):
-        try:
-            if os.path.exists(self.screenshot_path):
-                os.remove(self.screenshot_path)
-        except:
-            pass
+        shutil.rmtree(self.screenshot_dir, ignore_errors=True)
 
 
 class PixelMeasureTool:
@@ -502,18 +431,18 @@ class PixelMeasureTool:
 
         units = [
             ("Pixels (px)", "px", "Absolute pixel measurement"),
-            ("Points (pt)", "pt", "1pt = 1/72 inch"),
+            ("Points (pt)", "pt", "1pt = 1/72 inch (uses DPI)"),
             ("Em (em)", "em", "Relative to font-size (default 16px)"),
             ("Rem (rem)", "rem", "Relative to root font-size"),
-            ("Percentage (%)", "%", "Relative to parent (% of screen width)"),
-            ("Viewport Width (vw)", "vw", "1vw = 1% of viewport width"),
-            ("Viewport Height (vh)", "vh", "1vh = 1% of viewport height"),
+            ("Percentage (%)", "%", "% of the measured monitor's width"),
+            ("Viewport Width (vw)", "vw", "1vw = 1% of monitor width"),
+            ("Viewport Height (vh)", "vh", "1vh = 1% of monitor height"),
             ("Viewport Min (vmin)", "vmin", "1vmin = 1% of smaller dimension"),
             ("Viewport Max (vmax)", "vmax", "1vmax = 1% of larger dimension"),
             ("Centimeters (cm)", "cm", "Physical unit"),
             ("Millimeters (mm)", "mm", "Physical unit"),
             ("Inches (in)", "in", "Physical unit"),
-            ("Picas (pc)", "pc", "1pc = 12pt"),
+            ("Picas (pc)", "pc", "1pc = 12pt (uses DPI)"),
             ("Quarter-mm (Q)", "Q", "1Q = 1/4 millimeter"),
             ("Character (ch)", "ch", "Width of '0' (~0.5em)"),
             ("Ex height (ex)", "ex", "Height of 'x' (~0.5em)"),
@@ -559,10 +488,10 @@ class PixelMeasureTool:
         self.status_var.set("Taking screenshot...")
         self.root.update()
 
-        # Update screen dimensions based on selected monitor
-        if selection != "all" and self.monitors and selection < len(self.monitors):
-            self.screen_width = self.monitors[selection]['width']
-            self.screen_height = self.monitors[selection]['height']
+        # Viewport for vw/vh/%: the selected monitor, or the whole desktop for "all"
+        # (it used to keep the previously selected monitor's size).
+        self.screen_width, self.screen_height = measure_core.viewport_size(
+            selection, self.monitors, (self.root.winfo_screenwidth(), self.root.winfo_screenheight()))
 
         self.root.withdraw()
         self.root.after(500, self.show_screenshot_overlay)
@@ -571,12 +500,15 @@ class PixelMeasureTool:
         ScreenshotMeasure(self.root, self.on_measurement_complete,
                          self.selected_monitor, self.monitors)
 
-    def on_measurement_complete(self, point1, point2):
+    def on_measurement_complete(self, point1, point2, error=None):
         self.root.deiconify()
         self.start_btn.config(state=tk.NORMAL)
 
+        if error:
+            self.status_var.set(error)
+            return
         if point1 is None or point2 is None:
-            self.status_var.set("Measurement cancelled or failed")
+            self.status_var.set("Measurement cancelled")
             return
 
         self.point1 = point1
@@ -591,45 +523,22 @@ class PixelMeasureTool:
         if not self.point1 or not self.point2:
             return
 
+        # Invalid input (empty, 0, negative) used to fall back silently or divide by zero.
         try:
-            self.dpi = float(self.dpi_var.get())
-            self.base_font_size = float(self.font_var.get())
-        except ValueError:
-            self.dpi = 96
-            self.base_font_size = 16
+            self.dpi = measure_core.parse_positive(self.dpi_var.get(), "Screen DPI")
+            self.base_font_size = measure_core.parse_positive(self.font_var.get(), "Base font size")
+        except measure_core.SettingsError as e:
+            self.status_var.set(f"Settings not applied: {e}")
+            return
 
-        x1, y1 = self.point1
-        x2, y2 = self.point2
-
-        dx = x2 - x1
-        dy = y2 - y1
-        distance_px = math.sqrt(dx**2 + dy**2)
+        dx = self.point2[0] - self.point1[0]
+        dy = self.point2[1] - self.point1[1]
+        distance_px = measure_core.distance(self.point1, self.point2)
 
         self.diagonal_var.set(f"Δx: {abs(dx)}px | Δy: {abs(dy)}px | Diagonal: {distance_px:.2f}px")
 
-        measurements = {}
-
-        measurements["px"] = f"{distance_px:.2f} px"
-        measurements["pt"] = f"{distance_px * 0.75:.2f} pt"
-        measurements["pc"] = f"{distance_px * 0.75 / 12:.4f} pc"
-        measurements["in"] = f"{distance_px / self.dpi:.4f} in"
-        measurements["cm"] = f"{distance_px / self.dpi * 2.54:.4f} cm"
-        measurements["mm"] = f"{distance_px / self.dpi * 25.4:.4f} mm"
-        measurements["Q"] = f"{distance_px / self.dpi * 25.4 * 4:.4f} Q"
-
-        measurements["em"] = f"{distance_px / self.base_font_size:.4f} em"
-        measurements["rem"] = f"{distance_px / self.base_font_size:.4f} rem"
-        measurements["ch"] = f"{distance_px / (self.base_font_size * 0.5):.4f} ch"
-        measurements["ex"] = f"{distance_px / (self.base_font_size * 0.5):.4f} ex"
-
-        measurements["vw"] = f"{distance_px / self.screen_width * 100:.4f} vw"
-        measurements["vh"] = f"{distance_px / self.screen_height * 100:.4f} vh"
-        measurements["%"] = f"{distance_px / self.screen_width * 100:.4f} %"
-
-        vmin = min(self.screen_width, self.screen_height)
-        vmax = max(self.screen_width, self.screen_height)
-        measurements["vmin"] = f"{distance_px / vmin * 100:.4f} vmin"
-        measurements["vmax"] = f"{distance_px / vmax * 100:.4f} vmax"
+        measurements = measure_core.format_values(measure_core.convert(
+            distance_px, self.dpi, self.base_font_size, self.screen_width, self.screen_height))
 
         for unit, value in measurements.items():
             if unit in self.measurement_labels:

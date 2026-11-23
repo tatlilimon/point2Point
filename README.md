@@ -18,8 +18,8 @@ A cross-platform screen pixel measurement tool that allows you to measure distan
 | OS | Status | Notes |
 |----|--------|-------|
 | Linux | Fully Supported | Primary development platform |
-| macOS | Should Work | Requires screenshot tool (e.g., `screencapture`) |
-| Windows | Not Tested | May require modifications |
+| macOS | Not Tested | Uses the built-in `screencapture`; monitors are not detected (single-screen mode) |
+| Windows | Not Tested | Falls back to Pillow's `ImageGrab`; monitors are not detected (single-screen mode) |
 
 ### Display Protocols
 
@@ -37,27 +37,31 @@ A cross-platform screen pixel measurement tool that allows you to measure distan
 | `px` | Pixels (absolute) |
 | `pt` | Points (1pt = 1/72 inch) |
 | `pc` | Picas (1pc = 12pt) |
-| `em` | Relative to element font-size |
-| `rem` | Relative to root font-size |
-| `%` | Percentage of screen width |
-| `vw` | 1% of viewport width |
-| `vh` | 1% of viewport height |
-| `vmin` | 1% of smaller viewport dimension |
-| `vmax` | 1% of larger viewport dimension |
+| `em` | Relative to the base font size |
+| `rem` | Relative to the base (root) font size |
+| `%` | Percentage of the measured monitor's width |
+| `vw` | 1% of the measured monitor's width |
+| `vh` | 1% of the measured monitor's height |
+| `vmin` | 1% of the smaller monitor dimension |
+| `vmax` | 1% of the larger monitor dimension |
 | `cm` | Centimeters |
 | `mm` | Millimeters |
 | `in` | Inches |
 | `Q` | Quarter-millimeters |
-| `ch` | Width of "0" character |
-| `ex` | Height of "x" character |
+| `ch` | Width of "0", approximated as 0.5em |
+| `ex` | Height of "x", approximated as 0.5em |
+
+Physical units (`in`, `cm`, `mm`, `Q`, `pt`, `pc`) are computed from the **Screen DPI** setting: 1in = DPI pixels.
+At the default 96 DPI they match CSS's reference units (1in = 96px, 1px = 0.75pt). The viewport units use the
+monitor you measured on, or the whole desktop when you choose "All Monitors".
 
 ## Requirements
 
 ### Python Dependencies
 
-- Python 3.6+
-- Tkinter (usually included with Python)
-- Pillow (`pip install pillow`)
+- Python 3.8+
+- Tkinter (usually included with Python; on Fedora `sudo dnf install python3-tkinter`)
+- Pillow (`pip install -r requirements.txt`)
 
 ### Screenshot Tools (at least one required)
 
@@ -145,8 +149,10 @@ Press **ESC** at any time to cancel measurement.
 
 | Setting | Default | Description |
 |---------|---------|-------------|
-| Screen DPI | 96 | Adjust for accurate physical unit conversions (cm, mm, in) |
-| Base font size | 16px | Reference font size for em/rem calculations |
+| Screen DPI | 96 | Pixels per inch, used for the physical units (in, cm, mm, Q, pt, pc) |
+| Base font size | 16px | Reference font size for em, rem, ch and ex |
+
+Both must be numbers greater than 0; otherwise the status line shows why and the previous values stay in use.
 
 ## Multi-Monitor Setup
 
@@ -160,6 +166,14 @@ Point2Point automatically detects all connected monitors and their positions. Wh
 3. The screenshot will be cropped to the selected monitor
 
 ## Troubleshooting
+
+### "No screenshot tool worked"
+
+The tools are tried in this order: `gnome-screenshot`, `grim`, `scrot` (`screencapture` first on macOS), then
+Pillow's `ImageGrab`. Install the one for your desktop (see Requirements).
+
+The screenshot is written to a private temporary directory (readable only by you) and deleted when the
+measurement ends.
 
 ### Screenshot appears gray/empty
 
@@ -176,6 +190,17 @@ Point2Point automatically detects all connected monitors and their positions. Wh
 
 - This may happen on some Wayland compositors
 - Try using "All Monitors" option instead of a specific monitor
+
+## Development
+
+```bash
+python3 -m venv .venv
+.venv/bin/pip install -r requirements-dev.txt
+.venv/bin/python -m pytest
+```
+
+The tests cover the unit conversions, monitor parsing (`xrandr`, `wlr-randr`) and screenshot error handling in
+`measure_core.py`; they need no display.
 
 ## Contributing
 
